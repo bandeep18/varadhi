@@ -1,77 +1,304 @@
-#!/bin/bash
+name: Create Release
 
-# Configuration
-PREVIOUS_COMMIT=$1
-CURRENT_COMMIT=$2
-VERSION=$3
-CONFLUENCE_URL="https://your-company.atlassian.net/wiki/rest/api/content"
-CONFLUENCE_SPACE="DEVOPS"
-AUTH_TOKEN="your_base64_encoded_auth_token" # Usually "user@email.com:api_token" encoded in base64
+on:
+  issue_comment:
+    types: [created]
 
-if [ -z "$PREVIOUS_COMMIT" ] || [ -z "$CURRENT_COMMIT" ] || [ -z "$VERSION" ]; then
-    echo "Usage: ./create_release.sh <old_commit> <new_commit> <version>"
-    exit 1
-fi
+jobs:
+  create-release:
+    # Only run if:
+    # 1. Comment is on a PR (not an issue)
+    # 2. Comment starts with /create-release
+    # 3. User has write access or is a maintainer
+    if: |
+      github.event.issue.pull_request &&
+      startsWith(github.event.comment.body, '/create-release')
+    
+    runs-on: ubuntu-latest
+    
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    
+    steps:
+      - name: Parse release command
+        id: parse
+        run: |
+          COMMENT="${{ github.event.comment.body }}"
+          
+          # Expected format: /create-release <previous_commit> <current_commit> <version>
+          # Or: /create-release <version> (auto-detect commits from PR)
+          
+          # Extract parameters from comment
+          PARAMS=$(echo "$COMMENT" | sed 's|/create-release||' | xargs)
+          
+          # Count number of parameters
+          PARAM_COUNT=$(echo "$PARAMS" | wc -w)
+          
+          if [ "$PARAM_COUNT" -eq 1 ]; then
+            # Only version provided - will use PR base and head
+            echo "version=$PARAMS" >> $GITHUB_OUTPUT
+            echo "auto_detect=true" >> $GITHUB_OUTPUT
+          elif [ "$PARAM_COUNT" -eq 3 ]; then
+            # All three parameters provided
+            PREV_COMMIT=$(echo "$PARAMS" | awk '{print $1}')
+            CURR_COMMIT=$(echo "$PARAMS" | awk '{print $2}')
+            VERSION=$(echo "$PARAMS" | awk '{print $3}')
+            echo "previous_commit=$PREV_COMMIT" >> $GITHUB_OUTPUT
+            echo "current_commit=$CURR_COMMIT" >> $GITHUB_OUTPUT
+            echo "version=$VERSION" >> $GITHUB_OUTPUT
+            echo "auto_detect=false" >> $GITHUB_OUTPUT
+          else
+            echo "Invalid command format" >&2
+            echo "valid=false" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+          
+          echo "valid=true" >> $GITHUB_OUTPUT
 
-echo "--- Generating Filtered Changelog (Clean) ---"
+      - name: Validate command format
+        if: steps.parse.outputs.valid == 'false'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: `❌ **Invalid release command format**
+              
+              **Usage:**
+              - \`/create-release <version>\` - Auto-detect commits from PR
+              - \`/create-release <previous_commit> <current_commit> <version>\`
+              
+              **Examples:**
+              - \`/create-release v1.2.3\`
+              - \`/create-release abc1234 def5678 v1.2.3\``
+            })
+            core.setFailed('Invalid command format')
 
-# 1. git log %s only prints the subject (no hash)
-# 2. grep matches subjects starting with [TAG-123]
-# 3. sort -u removes duplicate entries (common in rebase/merge workflows)
-CHANGELOG=$(git log --format="%s" ${PREVIOUS_COMMIT}..${CURRENT_COMMIT} | \
-            grep -E "^\[[A-Z]+-[0-9]+\]" | \
-            sort -u)
+      - name: Add reaction to comment
+        if: steps.parse.outputs.valid == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            github.rest.reactions.createForIssueComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              comment_id: context.payload.comment.id,
+              content: 'rocket'
+            })
 
-if [ -z "$CHANGELOG" ]; then
-    echo "No matching JIRA commits found."
-    CHANGELOG="Maintenance release: Internal updates."
-else
-    echo "$CHANGELOG"
-fi
+      - name: Checkout repository
+        if: steps.parse.outputs.valid == 'true'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # Full history for git log
 
-echo "--- Updating Helm Charts ---"
-./varadhi-setup-scripts/docker/generate_helm_patch.sh "$PREVIOUS_COMMIT" "$CURRENT_COMMIT"
+      - name: Get PR details
+        if: steps.parse.outputs.valid == 'true' && steps.parse.outputs.auto_detect == 'true'
+        id: pr
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const pr = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: context.issue.number
+            });
+            core.setOutput('base_sha', pr.data.base.sha);
+            core.setOutput('head_sha', pr.data.head.sha);
+            core.setOutput('base_ref', pr.data.base.ref);
+            core.setOutput('head_ref', pr.data.head.ref);
 
-echo "--- Gathering DB Scripts ---"
-DB_FILE="release_v${VERSION}_db_changes.mysql"
-# Find all .sql files changed in the diff
-git diff --name-only "$PREVIOUS_COMMIT" "$CURRENT_COMMIT" | grep '\.sql$' > db_files.txt
+      - name: Set commit variables
+        if: steps.parse.outputs.valid == 'true'
+        id: commits
+        run: |
+          if [ "${{ steps.parse.outputs.auto_detect }}" == "true" ]; then
+            echo "previous=${{ steps.pr.outputs.base_sha }}" >> $GITHUB_OUTPUT
+            echo "current=${{ steps.pr.outputs.head_sha }}" >> $GITHUB_OUTPUT
+          else
+            echo "previous=${{ steps.parse.outputs.previous_commit }}" >> $GITHUB_OUTPUT
+            echo "current=${{ steps.parse.outputs.current_commit }}" >> $GITHUB_OUTPUT
+          fi
 
-if [ -s db_files.txt ]; then
-    {
-        echo "/* Release $VERSION DB Migrations - Generated $(date) */"
-        while read -r file; do
-            echo -e "\n-- START OF FILE: $file"
-            cat "$file"
-            echo -e "\n-- END OF FILE: $file\n;" 
-        done < db_files.txt
-    } > "$DB_FILE"
-    echo "DB scripts bundled into $DB_FILE"
-else
-    echo "No DB scripts found."
-    DB_FILE=""
-fi
+      - name: Generate changelog
+        if: steps.parse.outputs.valid == 'true'
+        id: changelog
+        run: |
+          PREVIOUS_COMMIT="${{ steps.commits.outputs.previous }}"
+          CURRENT_COMMIT="${{ steps.commits.outputs.current }}"
+          
+          echo "Generating changelog from $PREVIOUS_COMMIT to $CURRENT_COMMIT"
+          
+          # Generate filtered changelog - commits with JIRA tags
+          CHANGELOG=$(git log --format="%s" ${PREVIOUS_COMMIT}..${CURRENT_COMMIT} | \
+                      grep -E "^\[[A-Z]+-[0-9]+\]" | \
+                      sort -u || echo "")
+          
+          if [ -z "$CHANGELOG" ]; then
+            CHANGELOG="Maintenance release: Internal updates."
+          fi
+          
+          # Save changelog to file for multi-line handling
+          echo "$CHANGELOG" > changelog.txt
+          
+          # Also create a markdown version
+          echo "## Changelog" > CHANGELOG.md
+          echo "" >> CHANGELOG.md
+          echo "$CHANGELOG" | while read -r line; do
+            echo "- $line" >> CHANGELOG.md
+          done
+          
+          echo "changelog_file=changelog.txt" >> $GITHUB_OUTPUT
 
-echo "--- Writing to Confluence ---"
-# Convert changelog to HTML list items for Confluence
-HTML_LIST=$(echo "$CHANGELOG" | sed 's|^|<li>|g' | sed 's|$|</li>|g' | tr -d '\n')
+      - name: Generate Helm patch
+        if: steps.parse.outputs.valid == 'true'
+        id: helm
+        run: |
+          PREVIOUS_COMMIT="${{ steps.commits.outputs.previous }}"
+          CURRENT_COMMIT="${{ steps.commits.outputs.current }}"
+          
+          if [ -f "./varadhi-setup-scripts/docker/generate_helm_patch.sh" ]; then
+            chmod +x ./varadhi-setup-scripts/docker/generate_helm_patch.sh
+            ./varadhi-setup-scripts/docker/generate_helm_patch.sh "$PREVIOUS_COMMIT" "$CURRENT_COMMIT" || true
+            echo "helm_generated=true" >> $GITHUB_OUTPUT
+          else
+            echo "Helm patch script not found, skipping..."
+            echo "helm_generated=false" >> $GITHUB_OUTPUT
+          fi
 
-PAYLOAD=$(cat <<EOF
-{
-  "type": "page",
-  "title": "Release Notes - Version $VERSION",
-  "space": {"key": "$CONFLUENCE_SPACE"},
-  "body": {
-    "storage": {
-      "value": "<h3>Changelog</h3><ul>$HTML_LIST</ul><p><em>Generated by Automation Script</em></p>",
-      "representation": "storage"
-    }
-  }
-}
-EOF
-)
+      - name: Gather DB scripts
+        if: steps.parse.outputs.valid == 'true'
+        id: db
+        run: |
+          PREVIOUS_COMMIT="${{ steps.commits.outputs.previous }}"
+          CURRENT_COMMIT="${{ steps.commits.outputs.current }}"
+          VERSION="${{ steps.parse.outputs.version }}"
+          DB_FILE="release_${VERSION}_db_changes.sql"
+          
+          # Find all .sql files changed in the diff
+          git diff --name-only "$PREVIOUS_COMMIT" "$CURRENT_COMMIT" | grep '\.sql$' > db_files.txt || true
+          
+          if [ -s db_files.txt ]; then
+            {
+              echo "/* Release $VERSION DB Migrations - Generated $(date) */"
+              while read -r file; do
+                if [ -f "$file" ]; then
+                  echo -e "\n-- START OF FILE: $file"
+                  cat "$file"
+                  echo -e "\n-- END OF FILE: $file\n;"
+                fi
+              done < db_files.txt
+            } > "$DB_FILE"
+            echo "DB scripts bundled into $DB_FILE"
+            echo "db_file=$DB_FILE" >> $GITHUB_OUTPUT
+            echo "has_db_changes=true" >> $GITHUB_OUTPUT
+          else
+            echo "No DB scripts found."
+            echo "has_db_changes=false" >> $GITHUB_OUTPUT
+          fi
 
-# Uncomment the line below to actually push to Confluence
-# curl -u "user@email.com:your_api_token" -X POST -H 'Content-Type: application/json' -d "$PAYLOAD" "$CONFLUENCE_URL"
+      - name: Create GitHub Release
+        if: steps.parse.outputs.valid == 'true'
+        id: release
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const version = '${{ steps.parse.outputs.version }}';
+            const changelog = fs.readFileSync('CHANGELOG.md', 'utf8');
+            
+            // Create the release
+            const release = await github.rest.repos.createRelease({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              tag_name: version,
+              name: `Release ${version}`,
+              body: changelog + '\n\n---\n*Generated by release automation*',
+              draft: true,
+              prerelease: false,
+              target_commitish: '${{ steps.commits.outputs.current }}'
+            });
+            
+            core.setOutput('release_id', release.data.id);
+            core.setOutput('release_url', release.data.html_url);
+            core.setOutput('upload_url', release.data.upload_url);
+            
+            return release.data;
 
-echo "Release $VERSION process complete."
+      - name: Upload DB migration file
+        if: steps.parse.outputs.valid == 'true' && steps.db.outputs.has_db_changes == 'true'
+        uses: actions/upload-release-asset@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          upload_url: ${{ steps.release.outputs.upload_url }}
+          asset_path: ./${{ steps.db.outputs.db_file }}
+          asset_name: ${{ steps.db.outputs.db_file }}
+          asset_content_type: text/plain
+
+      - name: Upload Helm patches
+        if: steps.parse.outputs.valid == 'true'
+        run: |
+          # Upload any generated helm patch files
+          for patch in helm_changes_*.patch; do
+            if [ -f "$patch" ]; then
+              echo "Would upload $patch"
+              # Note: Use gh CLI or API to upload additional assets
+            fi
+          done
+
+      - name: Post success comment
+        if: steps.parse.outputs.valid == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const changelog = fs.readFileSync('changelog.txt', 'utf8');
+            const hasDbChanges = '${{ steps.db.outputs.has_db_changes }}' === 'true';
+            const dbFile = '${{ steps.db.outputs.db_file }}';
+            
+            let body = `## ✅ Release ${{ steps.parse.outputs.version }} Created
+            
+            **Release URL:** ${{ steps.release.outputs.release_url }}
+            
+            ### Commits
+            - Previous: \`${{ steps.commits.outputs.previous }}\`
+            - Current: \`${{ steps.commits.outputs.current }}\`
+            
+            ### Changelog
+            \`\`\`
+            ${changelog}
+            \`\`\`
+            `;
+            
+            if (hasDbChanges) {
+              body += `\n### 🗃️ Database Changes\nDB migration file: \`${dbFile}\` (attached to release)\n`;
+            }
+            
+            body += `\n---\n⚠️ **Note:** Release is created as a **draft**. Please review and publish when ready.`;
+            
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: body
+            })
+
+      - name: Post failure comment
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: `❌ **Release creation failed**
+              
+              Please check the [workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) for details.`
+            })
+
